@@ -1,0 +1,81 @@
+name: tfvars-apply (push)
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'env/*.auto.tfvars'
+jobs:
+  apply-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        env_ws: [dev, stage, prod]
+    permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Set workspace
+        run: echo "TF_WORKSPACE=${{ matrix.env_ws }}" >> $GITHUB_ENV
+
+      - name: Upload configuration (${{ matrix.env_ws }})
+        uses: hashicorp/tfc-workflows-github@8e08d1ba957673f5fbf971a22b3219639dc45661/actions/upload-configuration
+        id: upload
+        with:
+          workspace: ${{ env.TF_WORKSPACE }}
+          directory: ./terraform
+
+      - name: Create plan run (${{ matrix.env_ws }})
+        id: create-run
+        uses: hashicorp/tfc-workflows-github@8e08d1ba957673f5fbf971a22b3219639dc45661/actions/create-run
+        with:
+          workspace: ${{ env.TF_WORKSPACE }}
+          message: "Plan for ${{ github.workflow }} run #${{ github.run_number }}"
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Check if plan has changes (${{ matrix.env_ws }})
+        id: check-plan
+        env:
+          TFC_TOKEN: ${{ secrets.TFC_TOKEN }}
+          TFC_HOSTNAME: ${{ secrets.TFC_HOSTNAME }}
+        run: |
+          set -e
+          HOST="${TFC_HOSTNAME:-app.terraform.io}"
+          RUN_ID="${{ steps.create-run.outputs.run_id }}"
+          RESP="$(curl -sS             --header "Authorization: Bearer $TFC_TOKEN"             --header "Content-Type: application/vnd.api+json"             https://$HOST/api/v2/runs/$RUN_ID)"
+          TOTAL_CHANGES="$(echo "$RESP" | jq -r '[.data.attributes["resource-additions"], .data.attributes["resource-changes"], .data.attributes["resource-destructions"]] | map(select(type=="number")) | add // 0')"
+          echo "changes=$TOTAL_CHANGES" >> $GITHUB_OUTPUT
+          echo "Total changes: $TOTAL_CHANGES"
+
+      - name: Comment PR if no changes (best-effort)
+        if: steps.check-plan.outputs.changes == '0'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const sha = context.sha;
+            const prs = await github.request('GET /repos/{owner}/{repo}/commits/{ref}/pulls', {
+              owner, repo, ref: sha,
+              mediaType: { previews: ['groot'] }
+            });
+            if (!prs.data || prs.data.length === 0) {
+              core.info('No associated PR found to comment on.');
+              return;
+            }
+            const pr = prs.data[0];
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: pr.number,
+              body: '✅ Plan found **no changes**. Skipping apply in workflow.'
+            });
+
+      - name: Apply run (${{ matrix.env_ws }})
+        if: steps.check-plan.outputs.changes != '0'
+        uses: hashicorp/tfc-workflows-github@8e08d1ba957673f5fbf971a22b3219639dc45661/actions/apply-run
+        with:
+          run: ${{ steps.create-run.outputs.run_id }}

@@ -1,0 +1,37 @@
+name: stage-plan (PR)
+on:
+  pull_request:
+    branches: [ release/stage ]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Set workspace
+        run: echo "TF_WORKSPACE=stage" >> $GITHUB_ENV
+
+      - name: Run tfsec (SARIF)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | sh -s -- -b /usr/local/bin
+          tfsec --format sarif --out tfsec.sarif ./terraform
+      - name: Upload SARIF to Code Scanning
+        uses: github/codeql-action/upload-sarif@51f77329afa6477de8c49fc9c7046c15b9a4e79d
+        with:
+          sarif_file: tfsec.sarif
+
+      - name: Upload configuration (stage)
+        uses: hashicorp/tfc-workflows-github@8e08d1ba957673f5fbf971a22b3219639dc45661/actions/upload-configuration
+        with:
+          workspace: ${ env.TF_WORKSPACE }
+          directory: ./terraform
+      - name: Create speculative plan (stage)
+        uses: hashicorp/tfc-workflows-github@8e08d1ba957673f5fbf971a22b3219639dc45661/actions/create-run
+        with:
+          workspace: ${ env.TF_WORKSPACE }
+          message: "Speculative plan for stage (PR #${ github.event.pull_request.number })"
+          plan_only: true
